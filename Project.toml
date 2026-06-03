@@ -25,6 +25,8 @@ UnsafeArrays = "c4a57d5a-5b31-53a6-b365-19f8c011fbd6"
 [compat]
 ACEbase = "0.4.5"
 Combinatorics = "1.0.3"
+Cthulhu = "2"
+JET = "0.9, 0.10"
 DataStructures = "0.19.1"
 JSON = "0.21, 0.22"
 JuLIP = "0.16.0"
@@ -40,7 +42,9 @@ UnsafeArrays = "1.0.8"
 julia = "1.11"
 
 [extras]
+Cthulhu = "f68482b8-f384-11e8-15f7-abe071a5a75f"
 InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
+JET = "c3a54625-cd67-489e-a8e7-0a5a0ff4e31b"
 Pkg = "44cfe95a-1eb2-52ea-b672-e2afdf69b78f"
 PyCall = "438e738f-606a-5dbb-bf0a-cddfbfd45ab0"
 QuadGK = "1fd47b50-473d-5c70-9696-f719f8f3bcdc"
@@ -48,4 +52,4 @@ SymPy = "24249f21-da20-56a4-8eb1-6a02cf4ae2e6"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Test", "PyCall", "SymPy", "Pkg"]
+test = ["Test", "PyCall", "SymPy", "Pkg", "JET", "Cthulhu"]

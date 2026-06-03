@@ -301,7 +301,6 @@ function evaluate(basis::SymmetricBasis, cfg::UConfig)
    return B 
 end
 
-# NOTE: Nasty and completely not understood type instability here 
 function evaluate!(B, basis::SymmetricBasis, cfg::UConfig)
    AA = evaluate(basis.pibasis, cfg)
    evaluate!(B, basis, AA)

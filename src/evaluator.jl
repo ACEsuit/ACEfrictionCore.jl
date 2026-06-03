@@ -101,10 +101,7 @@ _alloc_dAco(dAAdA::AbstractVector, A::AbstractVector, c̃::AbstractArray, args..
 function _alloc_dAco(dAAdA::AbstractVector, A::AbstractVector, 
                      c̃::Union{TP, SVector{N, TP}}, dp = _One()
                      ) where {N, TP <: AbstractProperty} 
-   c̃_dp = contract(c̃, dp)   
-   @show eltype(dAAdA)
-   @show typeof(c̃_dp)
-   @show promote_type(eltype(dAAdA), eltype(c̃_dp))
+   c̃_dp = contract(c̃, dp)
    zeros( promote_type(eltype(dAAdA), typeof(c̃_dp)), length(A) )
 end
 
@@ -120,17 +117,32 @@ evaluate(::LinearACEModel, V::ProductEvaluator, cfg::AbstractConfiguration) =
 # compute one "site energy"
 function evaluate(V::ProductEvaluator, cfg::AbstractConfiguration)
    A = evaluate(V.pibasis.basis1p, cfg)
-   spec = V.pibasis.spec
-   pireal = V.pibasis.real 
-   symreal = V.real
-   # initialize output with a sensible type 
-   val = symreal(zero(eltype(V.coeffs)) * pireal(zero(eltype(A))))
+   # Determine the output type once and run the accumulation behind a function
+   # barrier (`_evaluate_inner`). `symreal` (e.g. `Base.real`) may map a
+   # complex-valued property to a real-valued one; without the barrier the
+   # `val` accumulator would widen to a small real/complex `Union` (a type
+   # instability that `@inferred` flags), because the 0-order branch adds the
+   # raw (complex) constant coefficient. Passing `TV` as a type parameter pins
+   # `val` to a single concrete type across all branches and the hot loop.
+   TV = typeof(V.real(zero(eltype(V.coeffs)) * V.pibasis.real(zero(eltype(A)))))
+   val = _evaluate_inner(TV, V, A)
+   release!(A)
+   return val
+end
 
-   # constant (0-order)
-   if spec.orders[1] == 0 
-      val += V.coeffs[1]
-      iAAinit = 2 
-   else 
+function _evaluate_inner(::Type{TV}, V::ProductEvaluator, A) where {TV}
+   spec = V.pibasis.spec
+   pireal = V.pibasis.real
+   symreal = V.real
+   val::TV = zero(TV)
+
+   # constant (0-order): this is the `aa = 1` case of the loop term below, so
+   # it must be passed through `symreal`/`pireal` for consistency (and to keep
+   # `val` at the single concrete type `TV`).
+   if spec.orders[1] == 0
+      val = val + symreal(pireal(V.coeffs[1]))
+      iAAinit = 2
+   else
       iAAinit = 1
    end
 
@@ -139,10 +151,9 @@ function evaluate(V::ProductEvaluator, cfg::AbstractConfiguration)
       for t = 2:spec.orders[iAA]
          aa *= A[spec.iAA2iA[iAA, t]]
       end
-      val += symreal(pireal(aa) * V.coeffs[iAA])
+      val = val + symreal(pireal(aa) * V.coeffs[iAA])
    end
 
-   release!(A)
    return val
 end
 
