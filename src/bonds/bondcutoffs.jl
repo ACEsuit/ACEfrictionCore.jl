@@ -5,7 +5,7 @@ module BondCutoffs
 
 import ACEfrictionCore
 import ACEfrictionCore: State, DState
-using JuLIP: AtomicNumber, chemical_symbol
+import ACEfrictionCore: _chemical_symbol, _atomic_number
 using StaticArrays
 using LinearAlgebra: norm, I
 
@@ -67,9 +67,9 @@ env_cutoff(env::CylindricalCutoff) = sqrt((env.rcutbond*.5 + env.zcutenv)^2+env.
 
 env_radius(env::CylindricalCutoff) = sqrt(env.zcutenv^2+env.rcutenv^2)
 
-env_transform(rrij::SVector, Zi, Zj, 
-      Rs::AbstractVector{<: SVector}, 
-      Zs::AbstractVector{<: AtomicNumber}, 
+env_transform(rrij::SVector, Zi, Zj,
+      Rs::AbstractVector{<: SVector},
+      Zs::AbstractVector{<: Integer},
       ::CylindricalCutoff)  = eucl2cyl(rrij, Zi, Zj, Rs, Zs)
 
 # rrule_env_transform(rrij::SVector, Zi, Zj, 
@@ -99,10 +99,10 @@ env_cutoff(env::EllipsoidCutoff) = max(env.rcutbond*.5 + env.zcutenv, sqrt(env.r
 env_radius(ec::EllipsoidCutoff) = max(ec.zcutenv, ec.rcutenv)
 
 
-env_transform(rrij::SVector, Zi, Zj, 
-    Rs::AbstractVector{<: SVector}, 
-    Zs::AbstractVector{<: AtomicNumber}, 
-    ec::EllipsoidCutoff) = ellipsoid2sphere(rrij, Zi, Zj, 
+env_transform(rrij::SVector, Zi, Zj,
+    Rs::AbstractVector{<: SVector},
+    Zs::AbstractVector{<: Integer},
+    ec::EllipsoidCutoff) = ellipsoid2sphere(rrij, Zi, Zj,
                             Rs,
                             Zs, 
                             ec.zcutenv, ec.rcutenv, ec.rcutbond)

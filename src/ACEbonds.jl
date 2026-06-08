@@ -11,7 +11,11 @@ include("./bonds/bondcutoffs.jl")
 include("./bonds/iterator.jl")
 
 
-include("./bonds/bondpot.jl")
+# bondpot.jl defines a JuLIP-calculator-style ACEBondPotential that is unused by
+# ACEfriction and is tightly coupled to JuLIP's calculator interface
+# (AbstractCalculator / JuLIP.MLIPs.IPBasis / energy). It is intentionally not
+# included as part of the JuLIP -> AtomsBase migration.
+# include("./bonds/bondpot.jl")
 
 include("./bonds/utils.jl")
 

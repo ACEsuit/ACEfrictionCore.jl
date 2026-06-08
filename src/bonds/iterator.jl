@@ -1,79 +1,94 @@
-using JuLIP, StaticArrays, LinearAlgebra
-import ACEfrictionCore: State, filter 
-using JuLIP.Potentials: neigsz
-using JuLIP: Atoms
-# using ACEfrictionCore: BondEnvelope, filter, State, CylindricalBondEnvelope
+using StaticArrays, LinearAlgebra
+import ACEfrictionCore: State, filter
+import ACEfrictionCore: _atomic_number, _chemical_symbol
+using AtomsBase: AbstractSystem, position, atomic_number
+using NeighbourLists: PairList, neigs
+using Unitful: ustrip, @u_str
 import ACEfrictionCore.ACEbonds.BondCutoffs: env_cutoff
 import ACEfrictionCore.ACEbonds.BondCutoffs: AbstractBondCutoff, env_filter, EllipsoidCutoff
 
 _msort(z1,z2) = (z1<=z2 ? (z1,z2) : (z2,z1)) #TODO: this is hack. Need to either not use it here or define it once across all packages.
 #env_cutoff(cutoff::EllipsoidCutoff) = max(cutoff.rcutbond*.5 + cutoff.zcutenv, sqrt((cutoff.rcutbond*.5)^2+ cutoff.rcutenv^2))
-env_cutoff(cutoffs::Dict{Tuple{AtomicNumber,AtomicNumber},CUTOFF}) where {CUTOFF<:AbstractBondCutoff} = maximum(env_cutoff(c) for c in values(cutoffs))
+env_cutoff(cutoffs::Dict{Tuple{Int,Int},CUTOFF}) where {CUTOFF<:AbstractBondCutoff} = maximum(env_cutoff(c) for c in values(cutoffs))
+
+# Extract JuLIP-free arrays from an AtomsBase system: positions as unitless
+# SVectors in Å, and species as plain Int atomic numbers. Built once per bonds(...)
+# call and stored in the iterator, mirroring the data JuLIP's `at.X` / `at.Z`
+# provided.
+function _system_arrays(sys::AbstractSystem)
+   N = length(sys)
+   X = SVector{3,Float64}[ SVector{3,Float64}(ustrip.(u"Å", position(sys, i))) for i in 1:N ]
+   Z = Int[ Int(atomic_number(sys, i)) for i in 1:N ]
+   return X, Z
+end
 
 
-bonds(at::Atoms, env::AbstractBondCutoff, args...) = 
-         bonds( at, env.rcutbond, env_cutoff(env), 
+bonds(sys::AbstractSystem, env::AbstractBondCutoff, args...) =
+         bonds( sys, env.rcutbond, env_cutoff(env),
                        (r, z) -> env_filter(r, z, env), args...)
 
 
 
-# function bonds(at::Atoms, rcutbond, rcutenv, env_filter; subset=nothing) 
-#    return (subset === nothing ? bonds(at::Atoms, rcutbond, rcutenv, env_filter) 
+# function bonds(at::Atoms, rcutbond, rcutenv, env_filter; subset=nothing)
+#    return (subset === nothing ? bonds(at::Atoms, rcutbond, rcutenv, env_filter)
 #                               : bonds(at::Atoms, rcutbond, rcutenv, env_filter,subset))
 # end
 
 # TODO: make this type-stable
-struct BondsIterator 
-   at
+struct BondsIterator
+   X
+   Z
+   N
    nlist_bond
-   nlist_env 
-   filter 
-end 
+   nlist_env
+   filter
+end
 
 """
-* rcutbond: include all bonds (i,j) such that rij <= rcutbond 
-* `rcutenv`: include all bond environment atoms k such that `|rk - mid| <= rcutenv` 
+* rcutbond: include all bonds (i,j) such that rij <= rcutbond
+* `rcutenv`: include all bond environment atoms k such that `|rk - mid| <= rcutenv`
 * `filter` : `filter(X) == true` if particle `X` is to be included; `false` if to be discarded from the environment
 """
-function bonds(at::Atoms, rcutbond, rcutenv, filter) 
-   nlist_bond = neighbourlist(at, rcutbond; recompute=true, storelist=false) 
-   nlist_env = neighbourlist(at, rcutenv; recompute=true, storelist=false)
-   return BondsIterator(at, nlist_bond, nlist_env, filter)
+function bonds(sys::AbstractSystem, rcutbond, rcutenv, filter)
+   X, Z = _system_arrays(sys)
+   nlist_bond = PairList(sys, rcutbond * u"Å")
+   nlist_env = PairList(sys, rcutenv * u"Å")
+   return BondsIterator(X, Z, length(Z), nlist_bond, nlist_env, filter)
 end
 
 function Base.iterate(iter::BondsIterator, state=(1,0))
-   i, q = state 
+   i, q = state
    # store temporary arrays for those...
    Js, Rs = neigs(iter.nlist_bond, i)
 
-   # nothing left to do 
-   if i >= length(iter.at) && q >= length(Js)
-      return nothing 
-   end 
+   # nothing left to do
+   if i >= iter.N && q >= length(Js)
+      return nothing
+   end
 
-   # increment: 
-   #   case 1: we haven't yet exhausted the current neighbours. 
-   #           just increment the q index pointing into Js 
+   # increment:
+   #   case 1: we haven't yet exhausted the current neighbours.
+   #           just increment the q index pointing into Js
    if q < length(Js)
       q += 1
-      # here we could build in a rule to skip any pair for which we don't 
-      # want to do the computation. 
+      # here we could build in a rule to skip any pair for which we don't
+      # want to do the computation.
 
-    #  case 2: if i < length(at) but q >= length(Js) then we need to 
-    #          increment the i index and get the new neighbours 
-   elseif i < length(iter.at) 
-      i += 1 
+    #  case 2: if i < length(at) but q >= length(Js) then we need to
+    #          increment the i index and get the new neighbours
+   elseif i < iter.N
+      i += 1
       Js, Rs = neigs(iter.nlist_bond, i)
-      q = 1 
-   else 
-      return nothing 
-   end 
+      q = 1
+   else
+      return nothing
+   end
 
    j = Js[q]   # index of neighbour (in central cell)
    rr0 = rrij = Rs[q]  # position of neighbour (in shifted cell) relative to i
-   # ssj = Rs[q] - iter.at.X[j]   # shift of atom j into shifted cell
-   
-   # now we construct the environment 
+   # ssj = Rs[q] - iter.X[j]   # shift of atom j into shifted cell
+
+   # now we construct the environment
    Js_e, Rs_e, Zs_e = _get_bond_env(iter, i, j, rrij)
 
    return (i, j, rrij, Js_e, Rs_e, Zs_e), (i, q)
@@ -81,40 +96,41 @@ end
 
 
 function _get_bond_env(iter::BondsIterator, i, j, rrij)
-   # TODO: store temporary arrays 
-   Js_i, Rs_i, Zs_i = neigsz(iter.nlist_env, iter.at, i)
+   # TODO: store temporary arrays
+   Js_i, Rs_i = neigs(iter.nlist_env, i)
+   Zs_i = iter.Z[Js_i]
 
-   rri = iter.at.X[i]
+   rri = iter.X[i]
    rrmid = rri + 0.5 * rrij
    Js = Int[]; sizehint!(Js,  length(Js_i) ÷ 4)
    Rs = typeof(rrij)[]; sizehint!(Rs,  length(Js_i) ÷ 4)
-   Zs = AtomicNumber[]; sizehint!(Zs,  length(Js_i) ÷ 4)
+   Zs = Int[]; sizehint!(Zs,  length(Js_i) ÷ 4)
 
-   ŝ = rrij/norm(rrij) 
-   
-   # find the bond and remember it; 
-   # TODO: this could now be integrated into the second loop 
-   q_bond = 0 
+   ŝ = rrij/norm(rrij)
+
+   # find the bond and remember it;
+   # TODO: this could now be integrated into the second loop
+   q_bond = 0
    for (q, rrq) in enumerate(Rs_i)
-      # rr = rrq + rri - rrmid 
+      # rr = rrq + rri - rrmid
       if rrq ≈ rrij   # TODO: replace this with checking for j and shift!
          @assert Js_i[q] == j
-         q_bond = q 
-         break 
+         q_bond = q
+         break
       end
    end
-   if q_bond == 0 
+   if q_bond == 0
       error("the central bond neigbour atom j was not found")
    end
 
-   # now add the environment 
+   # now add the environment
    for (q, rrq) in enumerate(Rs_i)
-      # skip the central bond 
-      if q == q_bond; continue; end 
-      # add the rest provided they fall within the provided filter 
-      rr = rrq + rri - rrmid 
-      z = dot(rr, ŝ)
-      r = norm(rr - z * ŝ)
+      # skip the central bond
+      if q == q_bond; continue; end
+      # add the rest provided they fall within the provided filter
+      rr = rrq + rri - rrmid
+      z = dot(rr, ŝ)
+      r = norm(rr - z * ŝ)
       if iter.filter(r, z)
          push!(Js, Js_i[q])
          push!(Rs, rr)
@@ -122,7 +138,7 @@ function _get_bond_env(iter::BondsIterator, i, j, rrij)
       end
    end
 
-   return Js, Rs, Zs 
+   return Js, Rs, Zs
 end
 
 
@@ -134,57 +150,60 @@ end
 
 
 struct FilteredBondsIterator
-   at
+   X
+   Z
+   N
    nlist_bond
-   nlist_env 
+   nlist_env
    env_filter
    subset
-end 
+end
 
 """
-* rcutbond: include all bonds (i,j) such that rij <= rcutbond 
-* `rcutenv`: include all bond environment atoms k such that `|rk - mid| <= rcutenv` 
+* rcutbond: include all bonds (i,j) such that rij <= rcutbond
+* `rcutenv`: include all bond environment atoms k such that `|rk - mid| <= rcutenv`
 * `env_filter` : `env_filter(X) == true` if particle `X` is to be included; `false` if to be discarded from the environment
-* `subset` : can either be of type Array{<:Int} in which case the bond iterator iterates only over  bonds between atom pairs where the indices of both atoms are contained in indsf. 
+* `subset` : can either be of type Array{<:Int} in which case the bond iterator iterates only over  bonds between atom pairs where the indices of both atoms are contained in indsf.
 Alternatively, indsf can also be of the form of a filter function `atom_filter(i::Int,at::AbstractAtoms)::Bool`, that returns `true` if bonds to the ith atom
    in the configuration `at` are to be included in the iterator, and `false`` otherwise. Consequently, the iterator only iterates over bonds between atom pairs
    where both atoms satisfy the filter criterion.
 """
-bonds(at::Atoms, rcutbond, rcutenv, env_filter, subset) = FilteredBondsIterator(at, rcutbond, rcutenv, env_filter, subset)
-bonds(at::Atoms, cutoff::AbstractBondCutoff, filter=(_,_)->true) = FilteredBondsIterator( at, cutoff.rcutbond, 
+bonds(sys::AbstractSystem, rcutbond, rcutenv, env_filter, subset) = FilteredBondsIterator(sys, rcutbond, rcutenv, env_filter, subset)
+bonds(sys::AbstractSystem, cutoff::AbstractBondCutoff, filter=(_,_)->true) = FilteredBondsIterator( sys, cutoff.rcutbond,
                                                                    env_cutoff(cutoff) ,
                                                                   (r, z) -> env_filter(r, z, cutoff),  filter )
 
 """
-* rcutbond: include all bonds (i,j) such that rij <= rcutbond 
-* `rcutenv`: include all bond environment atoms k such that `|rk - mid| <= rcutenv` 
+* rcutbond: include all bonds (i,j) such that rij <= rcutbond
+* `rcutenv`: include all bond environment atoms k such that `|rk - mid| <= rcutenv`
 * `env_filter` : `env_filter(X) == true` if particle `X` is to be included; `false` if to be discarded from the environment
 """
-function FilteredBondsIterator(at::Atoms, rcutbond::Real, rcutenv::Real, env_filter, subset::Array{<:Int}) 
-   nlist_bond = neighbourlist(at, rcutbond; recompute=true, storelist=false) 
-   nlist_env = neighbourlist(at, rcutenv; recompute=true, storelist=false)
-   return FilteredBondsIterator(at, nlist_bond, nlist_env, env_filter, subset)
+function FilteredBondsIterator(sys::AbstractSystem, rcutbond::Real, rcutenv::Real, env_filter, subset::Array{<:Int})
+   X, Z = _system_arrays(sys)
+   nlist_bond = PairList(sys, rcutbond * u"Å")
+   nlist_env = PairList(sys, rcutenv * u"Å")
+   return FilteredBondsIterator(X, Z, length(Z), nlist_bond, nlist_env, env_filter, subset)
 end
 
-function FilteredBondsIterator(at::Atoms, rcutbond::Real, rcutenv::Real, env_filter, filter) 
-   subset = findall(i->filter(i,at), 1:length(at) )
+function FilteredBondsIterator(sys::AbstractSystem, rcutbond::Real, rcutenv::Real, env_filter, filter)
+   subset = findall(i->filter(i,sys), 1:length(sys) )
     #@show inds
-   return FilteredBondsIterator(at, rcutbond, rcutenv, env_filter, subset) 
+   return FilteredBondsIterator(sys, rcutbond, rcutenv, env_filter, subset)
 end
 
 
 function increment(iter::FilteredBondsIterator, state)
     ic, ib, Js, Rs = state
     ib = ib + 1 # increase bond index
-    if ib > length(Js) # already visited/iterated over all atoms in environment ? 
-        ic = ic + 1 # increase index of center atom 
-        if ic > length(iter.subset) # all relevant center atoms already visited?  
-            return (nothing, ib, Js, Rs) # if yes, done! 
+    if ib > length(Js) # already visited/iterated over all atoms in environment ?
+        ic = ic + 1 # increase index of center atom
+        if ic > length(iter.subset) # all relevant center atoms already visited?
+            return (nothing, ib, Js, Rs) # if yes, done!
         else
             ib = 1 # if no start at first atom in next environment
             Js, Rs = neigs(iter.nlist_bond, iter.subset[ic])
         end
-    end 
+    end
     return (ic, ib, Js, Rs)
 end
 
@@ -200,10 +219,10 @@ function Base.iterate(iter::FilteredBondsIterator)
 end
 
 function Base.iterate(iter::FilteredBondsIterator, state)
-   ic, ib, Js, Rs = state 
+   ic, ib, Js, Rs = state
 
    # Check whether s must be incremented (jumpt to next centre atom) or nothing left to iterate over
-   if ic > length(iter.subset)    # nothing left to do 
+   if ic > length(iter.subset)    # nothing left to do
     return nothing
    end
    #println("Before while")
@@ -219,9 +238,9 @@ function Base.iterate(iter::FilteredBondsIterator, state)
    i = iter.subset[ic]
    j = Js[ib]   # index of neighbour (in central cell)
    rrij = Rs[ib]  # position of neighbour (in shifted cell) relative to i
-   # ssj = Rs[q] - iter.at.X[j]   # shift of atom j into shifted cell
+   # ssj = Rs[q] - iter.X[j]   # shift of atom j into shifted cell
    # @show (i,j)
-   # now we construct the environment 
+   # now we construct the environment
    Js_e, Rs_e, Zs_e = _get_bond_env(iter, i, j, rrij)
 
    return (i, j, rrij, Js_e, Rs_e, Zs_e), (ic, ib, Js, Rs)
@@ -229,40 +248,41 @@ end
 
 
 function _get_bond_env(iter::FilteredBondsIterator, i, j, rrij)
-   # TODO: store temporary arrays 
-   Js_i, Rs_i, Zs_i = neigsz(iter.nlist_env, iter.at, i)
+   # TODO: store temporary arrays
+   Js_i, Rs_i = neigs(iter.nlist_env, i)
+   Zs_i = iter.Z[Js_i]
 
-   rri = iter.at.X[i]
+   rri = iter.X[i]
    rrmid = rri + 0.5 * rrij
    Js = Int[]; sizehint!(Js,  length(Js_i) ÷ 4)
    Rs = typeof(rrij)[]; sizehint!(Rs,  length(Js_i) ÷ 4)
-   Zs = AtomicNumber[]; sizehint!(Zs,  length(Js_i) ÷ 4)
+   Zs = Int[]; sizehint!(Zs,  length(Js_i) ÷ 4)
 
-   ŝ = rrij/norm(rrij) 
-   
-   # find the bond and remember it; 
-   # TODO: this could now be integrated into the second loop 
-   q_bond = 0 
+   ŝ = rrij/norm(rrij)
+
+   # find the bond and remember it;
+   # TODO: this could now be integrated into the second loop
+   q_bond = 0
    for (q, rrq) in enumerate(Rs_i)
-      # rr = rrq + rri - rrmid 
+      # rr = rrq + rri - rrmid
       if rrq ≈ rrij   # TODO: replace this with checking for j and shift!
          @assert Js_i[q] == j
-         q_bond = q 
-         break 
+         q_bond = q
+         break
       end
    end
-   if q_bond == 0 
+   if q_bond == 0
       error("the central bond neigbour atom j was not found")
    end
 
-   # now add the environment 
+   # now add the environment
    for (q, rrq) in enumerate(Rs_i)
-      # skip the central bond 
-      if q == q_bond; continue; end 
-      # add the rest provided they fall within the provided env_filter 
-      rr = rrq + rri - rrmid 
-      z = dot(rr, ŝ)
-      r = norm(rr - z * ŝ)
+      # skip the central bond
+      if q == q_bond; continue; end
+      # add the rest provided they fall within the provided env_filter
+      rr = rrq + rri - rrmid
+      z = dot(rr, ŝ)
+      r = norm(rr - z * ŝ)
       if iter.env_filter(r, z) #TODO: by modifying the env_filter function we could allow for species pair-dependent Ellipsoid cutoffs.
          push!(Js, Js_i[q])
          push!(Rs, rr)
@@ -270,70 +290,73 @@ function _get_bond_env(iter::FilteredBondsIterator, i, j, rrij)
       end
    end
 
-   return Js, Rs, Zs 
+   return Js, Rs, Zs
 end
 
 struct FilteredBondsIteratorVarCutoff
-   at
+   X
+   Z
+   N
    nlist_bond
-   nlist_env 
+   nlist_env
    subset
    cutoffs
-end 
+end
 
 """
-* rcutbond: include all bonds (i,j) such that rij <= rcutbond 
-* `rcutenv`: include all bond environment atoms k such that `|rk - mid| <= rcutenv` 
+* rcutbond: include all bonds (i,j) such that rij <= rcutbond
+* `rcutenv`: include all bond environment atoms k such that `|rk - mid| <= rcutenv`
 * `env_filter` : `env_filter(r,z,zzi,zzj) == true` if particle `X` is to be included; `false` if to be discarded from the environment
-* `subset` : can either be of type Array{<:Int} in which case the bond iterator iterates only over  bonds between atom pairs where the indices of both atoms are contained in indsf. 
+* `subset` : can either be of type Array{<:Int} in which case the bond iterator iterates only over  bonds between atom pairs where the indices of both atoms are contained in indsf.
 Alternatively, indsf can also be of the form of a filter function `atom_filter(i::Int,at::AbstractAtoms)::Bool`, that returns `true` if bonds to the ith atom
    in the configuration `at` are to be included in the iterator, and `false`` otherwise. Consequently, the iterator only iterates over bonds between atom pairs
    where both atoms satisfy the filter criterion.
 """
-function bonds(at::Atoms, cutoffs::Dict{Tuple{AtomicNumber,AtomicNumber},CUTOFF}, subset::Array{<:Int}) where {CUTOFF<:AbstractBondCutoff}
+function bonds(sys::AbstractSystem, cutoffs::Dict{Tuple{Int,Int},CUTOFF}, subset::Array{<:Int}) where {CUTOFF<:AbstractBondCutoff}
    rcutbond =  maximum(cutoff.rcutbond for cutoff in values(cutoffs))
    rcutenv = env_cutoff(cutoffs)
-   return FilteredBondsIteratorVarCutoff(at, rcutbond, rcutenv,subset, cutoffs)
+   return FilteredBondsIteratorVarCutoff(sys, rcutbond, rcutenv, subset, cutoffs)
 end
 
-function bonds(at::Atoms, cutoffs::Dict{Tuple{AtomicNumber,AtomicNumber},CUTOFF}, filter= _->true) where {CUTOFF<:AbstractBondCutoff}
-   subset = findall(i->filter(i,at), 1:length(at) )
-   return bonds(at, cutoffs, subset) 
+function bonds(sys::AbstractSystem, cutoffs::Dict{Tuple{Int,Int},CUTOFF}, filter= _->true) where {CUTOFF<:AbstractBondCutoff}
+   subset = findall(i->filter(i,sys), 1:length(sys) )
+   return bonds(sys, cutoffs, subset)
 end
 
 
 
 
 """
-* rcutbond: include all bonds (i,j) such that rij <= rcutbond 
-* `rcutenv`: include all bond environment atoms k such that `|rk - mid| <= rcutenv` 
+* rcutbond: include all bonds (i,j) such that rij <= rcutbond
+* `rcutenv`: include all bond environment atoms k such that `|rk - mid| <= rcutenv`
 * `env_filter` : `env_filter(X) == true` if particle `X` is to be included; `false` if to be discarded from the environment
 """
-function FilteredBondsIteratorVarCutoff(at::Atoms, rcutbond::Real, rcutenv::Real, subset::Array{<:Int}, cutoffs) 
-   nlist_bond = neighbourlist(at, rcutbond; recompute=true, storelist=false) 
-   nlist_env = neighbourlist(at, rcutenv; recompute=true, storelist=false)
-   return FilteredBondsIteratorVarCutoff(at, nlist_bond, nlist_env, subset, cutoffs)
+function FilteredBondsIteratorVarCutoff(sys::AbstractSystem, rcutbond::Real, rcutenv::Real, subset::Array{<:Int}, cutoffs)
+   X, Z = _system_arrays(sys)
+   nlist_bond = PairList(sys, rcutbond * u"Å")
+   nlist_env = PairList(sys, rcutenv * u"Å")
+   return FilteredBondsIteratorVarCutoff(X, Z, length(Z), nlist_bond, nlist_env, subset, cutoffs)
 end
 
-function FilteredBondsIteratorVarCutoff(at::Atoms, rcutbond::Real, rcutenv::Real, env_filter, filter) 
-   subset = findall(i->filter(i,at), 1:length(at) )
+function FilteredBondsIteratorVarCutoff(sys::AbstractSystem, rcutbond::Real, rcutenv::Real, env_filter, filter)
+   subset = findall(i->filter(i,sys), 1:length(sys) )
     #@show inds
-   return FilteredBondsIteratorVarCutoff(at, rcutbond, rcutenv, env_filter, subset) 
+   return FilteredBondsIteratorVarCutoff(sys, rcutbond, rcutenv, env_filter, subset)
 end
 
 
 function increment(iter::FilteredBondsIteratorVarCutoff, state)
     ic, ib, Js, Rs = state
     ib = ib + 1 # increase bond index
-    if ib > length(Js) # already visited/iterated over all atoms in environment ? 
-        ic = ic + 1 # increase index of center atom 
-        if ic > length(iter.subset) # all relevant center atoms already visited?  
-            return (nothing, ib, Js, Rs) # if yes, done! 
+    if ib > length(Js) # already visited/iterated over all atoms in environment ?
+        ic = ic + 1 # increase index of center atom
+        if ic > length(iter.subset) # all relevant center atoms already visited?
+            return (nothing, ib, Js, Rs) # if yes, done!
         else
             ib = 1 # if no start at first atom in next environment
             Js, Rs = neigs(iter.nlist_bond, iter.subset[ic])
         end
-    end 
+    end
     return (ic, ib, Js, Rs)
 end
 
@@ -349,10 +372,10 @@ function Base.iterate(iter::FilteredBondsIteratorVarCutoff)
 end
 
 function Base.iterate(iter::FilteredBondsIteratorVarCutoff, state)
-   ic, ib, Js, Rs = state 
-   Zs = iter.at.Z[Js]
+   ic, ib, Js, Rs = state
+   Zs = iter.Z[Js]
    # Check whether s must be incremented (jumpt to next centre atom) or nothing left to iterate over
-   if ic > length(iter.subset)    # nothing left to do 
+   if ic > length(iter.subset)    # nothing left to do
     return nothing
    end
    #println("Before while")
@@ -361,16 +384,16 @@ function Base.iterate(iter::FilteredBondsIteratorVarCutoff, state)
         (ic, ib, Js, Rs) = increment(iter, (ic, ib, Js, Rs))
         if isnothing(ic)
             return nothing
-        elseif !isempty(Js) && Js[ib] in iter.subset && haskey(iter.cutoffs,_msort(iter.at.Z[iter.subset[ic]],iter.at.Z[Js[ib]])) && norm(Rs[ib]) < iter.cutoffs[_msort(iter.at.Z[iter.subset[ic]],iter.at.Z[Js[ib]])].rcutbond  # here we could add a finer filter criterion, e.g. iter.fiter(iter.subset[ic], Js[ib], iter.at )
+        elseif !isempty(Js) && Js[ib] in iter.subset && haskey(iter.cutoffs,_msort(iter.Z[iter.subset[ic]],iter.Z[Js[ib]])) && norm(Rs[ib]) < iter.cutoffs[_msort(iter.Z[iter.subset[ic]],iter.Z[Js[ib]])].rcutbond  # here we could add a finer filter criterion, e.g. iter.fiter(iter.subset[ic], Js[ib], iter.at )
             break
         end
    end
    i = iter.subset[ic]
    j = Js[ib]   # index of neighbour (in central cell)
    rrij = Rs[ib]  # position of neighbour (in shifted cell) relative to i
-   # ssj = Rs[q] - iter.at.X[j]   # shift of atom j into shifted cell
+   # ssj = Rs[q] - iter.X[j]   # shift of atom j into shifted cell
    # @show (i,j)
-   # now we construct the environment 
+   # now we construct the environment
    Js_e, Rs_e, Zs_e = _get_bond_env(iter, i, j, rrij)
 
    return (i, j, rrij, Js_e, Rs_e, Zs_e), (ic, ib, Js, Rs)
@@ -378,41 +401,42 @@ end
 
 
 function _get_bond_env(iter::FilteredBondsIteratorVarCutoff, i, j, rrij)
-   # TODO: store temporary arrays 
-   Js_i, Rs_i, Zs_i = neigsz(iter.nlist_env, iter.at, i)
+   # TODO: store temporary arrays
+   Js_i, Rs_i = neigs(iter.nlist_env, i)
+   Zs_i = iter.Z[Js_i]
 
-   rri = iter.at.X[i]
+   rri = iter.X[i]
    rrmid = rri + 0.5 * rrij
    Js = Int[]; sizehint!(Js,  length(Js_i) ÷ 4)
    Rs = typeof(rrij)[]; sizehint!(Rs,  length(Js_i) ÷ 4)
-   Zs = AtomicNumber[]; sizehint!(Zs,  length(Js_i) ÷ 4)
+   Zs = Int[]; sizehint!(Zs,  length(Js_i) ÷ 4)
 
-   ŝ = rrij/norm(rrij) 
-   
-   # find the bond and remember it; 
-   # TODO: this could now be integrated into the second loop 
-   q_bond = 0 
+   ŝ = rrij/norm(rrij)
+
+   # find the bond and remember it;
+   # TODO: this could now be integrated into the second loop
+   q_bond = 0
    for (q, rrq) in enumerate(Rs_i)
-      # rr = rrq + rri - rrmid 
+      # rr = rrq + rri - rrmid
       if rrq ≈ rrij   # TODO: replace this with checking for j and shift!
          @assert Js_i[q] == j
-         q_bond = q 
-         break 
+         q_bond = q
+         break
       end
    end
-   if q_bond == 0 
+   if q_bond == 0
       error("the central bond neigbour atom j was not found")
    end
 
-   # now add the environment 
-   cutoff = iter.cutoffs[_msort(iter.at.Z[i], iter.at.Z[j])]
+   # now add the environment
+   cutoff = iter.cutoffs[_msort(iter.Z[i], iter.Z[j])]
    for (q, rrq) in enumerate(Rs_i)
-      # skip the central bond 
-      if q == q_bond; continue; end 
-      # add the rest provided they fall within the provided env_filter 
-      rr = rrq + rri - rrmid 
-      z = dot(rr, ŝ)
-      r = norm(rr - z * ŝ)
+      # skip the central bond
+      if q == q_bond; continue; end
+      # add the rest provided they fall within the provided env_filter
+      rr = rrq + rri - rrmid
+      z = dot(rr, ŝ)
+      r = norm(rr - z * ŝ)
       if env_filter(r, z, cutoff) #TODO: by modifying the env_filter function we could allow for species pair-dependent Ellipsoid cutoffs.
          push!(Js, Js_i[q])
          push!(Rs, rr)
@@ -420,7 +444,7 @@ function _get_bond_env(iter::FilteredBondsIteratorVarCutoff, i, j, rrij)
       end
    end
 
-   return Js, Rs, Zs 
+   return Js, Rs, Zs
 end
 
 

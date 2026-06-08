@@ -250,7 +250,8 @@ include("eucl/cov_coeffs_dict.jl")
 
 abstract type AbstractEuclideanMatrix{T} <: AbstractProperty end
 
-real(φ::E) where { E <: AbstractEuclideanMatrix} = E(real.(φ.val))
+# `real` is defined per concrete type in the metaprogramming loop below
+# (type-changing, e.g. EuclideanMatrix{ComplexF64} -> EuclideanMatrix{Float64}).
 
 +(x::SMatrix{3}, y::E) where { E <: AbstractEuclideanMatrix} = E(x + y.val)
 
@@ -387,6 +388,11 @@ for E = (:EuclideanMatrix,:SymmetricEuclideanMatrix)
  
        complex(φ::$E) = $E(complex(φ.val))
        complex(::Type{$E{T}}) where {T} = $E{complex(T)}
+
+       # type-changing real (mirrors EuclideanVector/Invariant): a complex
+       # matrix property maps to a real-valued one, e.g.
+       # EuclideanMatrix{ComplexF64} -> EuclideanMatrix{Float64}.
+       real(φ::$E) = $E(real.(φ.val))
     
        Base.convert(::Type{$E{T}}, φ::$E{T}) where {T<:Number} = $E(φ.val) #This function was previously not defined for EuclideanMatrix 
        isrealB(::$E{T}) where {T} = (T == real(T))

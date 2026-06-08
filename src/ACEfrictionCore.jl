@@ -72,6 +72,7 @@ normsq(x) = dot(x, x)
 
 
 include("utils/auxiliary.jl")
+include("utils/species.jl")
 include("transforms/lambdas.jl")
 
 include("utils/pools.jl")
